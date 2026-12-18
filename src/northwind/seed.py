@@ -12,10 +12,8 @@ from __future__ import annotations
 
 import os
 import random
-import sqlite3
 from datetime import UTC, datetime, timedelta
 
-from .store import SCHEMA
 
 NOW = datetime.now(UTC).replace(microsecond=0)
 
@@ -79,48 +77,59 @@ PLANTED = [
 ]
 
 
-def seed(path: str) -> None:
-    if os.path.exists(path):
-        os.remove(path)
-    conn = sqlite3.connect(path)
-    conn.executescript(SCHEMA)
+def build_rows() -> dict[str, list[tuple]]:
     price = {p[0]: p[2] for p in PRODUCTS}
-    conn.executemany("INSERT INTO customers VALUES (?,?,?,?,?)",
-                     [(*c, iso(random.Random(c[0]).randint(60, 400))) for c in CUSTOMERS])
-    conn.executemany("INSERT INTO products VALUES (?,?,?,?,?)", PRODUCTS)
+    rows: dict[str, list[tuple]] = {
+        "customers": [(*c, iso(random.Random(c[0]).randint(60, 400))) for c in CUSTOMERS],
+        "products": list(PRODUCTS),
+        "orders": [],
+        "order_items": [],
+    }
 
     def add_order(oid, cid, status, ordered, delivered, items):
         total = round(sum(price[p] * q for p, q in items), 2)
-        conn.execute("INSERT INTO orders VALUES (?,?,?,?,?,?)",
-                     (oid, cid, status, total, iso(ordered),
-                      iso(delivered) if delivered is not None else None))
-        conn.executemany("INSERT INTO order_items VALUES (?,?,?,?)",
-                         [(oid, p, q, price[p]) for p, q in items])
+        rows["orders"].append((oid, cid, status, total, iso(ordered),
+                               iso(delivered) if delivered is not None else None))
+        rows["order_items"] += [(oid, p, q, price[p]) for p, q in items]
 
     for o in PLANTED:
         add_order(*o)
-
     rng = random.Random(42)
-    number = 1009
-    while number <= 1050:
-        cid = rng.choice([c[0] for c in CUSTOMERS if c[0] not in ("C002",)])
+    for number in range(1009, 1051):
+        cid = rng.choice([c[0] for c in CUSTOMERS if c[0] != "C002"])
         items = [(p, rng.randint(1, 2)) for p in rng.sample(list(price), rng.randint(1, 3))]
         age = rng.randint(2, 120)
         status = "in_transit" if age <= 4 else rng.choice(["delivered"] * 7 + ["cancelled"])
         delivered = None if status in ("in_transit", "cancelled") else max(age - 4, 0)
         add_order(f"NW-{number}", cid, status, age, delivered, items)
-        number += 1
-    conn.commit()
-    conn.close()
+    return rows
+
+
+def seed(target: str) -> None:
+    """Reset and fill a database. `target` is a SQLite path or a postgresql:// URL."""
+    from .db import connect
+
+    if not target.startswith(("postgresql://", "postgres://")) and os.path.exists(target):
+        os.remove(target)
+    db = connect(target)
+    db.reset_schema()
+    for table, rows in build_rows().items():
+        marks = ",".join("?" * len(rows[0]))
+        for r in rows:
+            db.run(f"INSERT INTO {table} VALUES ({marks})", r)
+    db.commit()
 
 
 def main() -> None:
-    path = os.environ.get("NORTHWIND_DB", "northwind.db")
-    seed(path)
-    c = sqlite3.connect(path)
-    counts = {t: c.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+    target = os.environ.get("DATABASE_URL") or os.environ.get("NORTHWIND_DB", "northwind.db")
+    seed(target)
+    from .db import connect
+
+    db = connect(target)
+    counts = {t: db.run(f"SELECT count(*) AS n FROM {t}")[0]["n"]
               for t in ("customers", "products", "orders", "order_items")}
-    print(f"Seeded {path}: {counts}")
+    shown = target.split("@")[-1] if "@" in target else target
+    print(f"Seeded {shown}: {counts}")
 
 
 if __name__ == "__main__":

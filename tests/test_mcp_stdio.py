@@ -10,7 +10,7 @@ from mcp.client.stdio import stdio_client
 async def _session(db, tier, fn):
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "northwind.server"],
-        env={"NORTHWIND_DB": db, "NORTHWIND_TIER": tier, "PYTHONPATH": "src",
+        env={"DATABASE_URL" if db.startswith("postgres") else "NORTHWIND_DB": db, "NORTHWIND_TIER": tier, "PYTHONPATH": "src",
              "SYSTEMROOT": __import__("os").environ.get("SYSTEMROOT", "")})
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()

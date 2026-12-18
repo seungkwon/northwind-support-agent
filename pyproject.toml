@@ -4,7 +4,15 @@ version = "0.1.0"
 description = "Customer-support AI agent over a custom MCP server (fictional shop, synthetic data)"
 requires-python = ">=3.11"
 dependencies = [
-  "mcp>=1.30,<2",   # pinned to the v1 API line
+  "langchain-anthropic>=1.9.1",
+  "langchain-mcp-adapters>=0.3.2",
+  "langchain-openai>=1.8.11",
+  "langgraph>=1",
+  "langgraph-checkpoint-postgres>=3.3.0",
+  "mcp>=1.30,<2", # pinned to the v1 API line
+  "pgvector>=0.5.1",
+  "psycopg[binary,pool]>=3.3.10",
+  "python-dotenv>=1.2.4",
 ]
 
 [dependency-groups]

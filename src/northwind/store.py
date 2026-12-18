@@ -1,32 +1,10 @@
 """Storage layer behind a small interface so SQLite (day 1) can be swapped for Postgres (day 2)."""
 from __future__ import annotations
 
-import sqlite3
 from datetime import UTC, datetime
 from typing import Protocol
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS customers (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
-  tier TEXT NOT NULL CHECK (tier IN ('standard','vip')), created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS products (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, price REAL NOT NULL,
-  category TEXT NOT NULL, refundable INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS orders (
-  id TEXT PRIMARY KEY, customer_id TEXT NOT NULL REFERENCES customers(id),
-  status TEXT NOT NULL, total REAL NOT NULL, ordered_at TEXT NOT NULL, delivered_at TEXT);
-CREATE TABLE IF NOT EXISTS order_items (
-  order_id TEXT NOT NULL REFERENCES orders(id), product_id TEXT NOT NULL REFERENCES products(id),
-  qty INTEGER NOT NULL, unit_price REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS refund_requests (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL REFERENCES orders(id),
-  amount REAL NOT NULL, reason TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','executed')),
-  approved_by TEXT, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS crm_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id TEXT NOT NULL REFERENCES customers(id),
-  summary TEXT NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL);
-"""
+from .db import Db, SqliteDb
 
 REFUNDABLE_ORDER_STATUSES = ("delivered", "damage_reported")
 
@@ -62,29 +40,32 @@ class Store(Protocol):
     def execute_refund(self, request_id: str) -> dict: ...
     def log_to_crm(self, customer_id: str, summary: str, outcome: str) -> dict: ...
     def get_customer(self, customer_id: str) -> dict: ...
+    def get_refund(self, request_id: str) -> dict: ...
+    def list_refunds(self, status: str | None = None) -> list[dict]: ...
+    def list_crm(self, limit: int = 50) -> list[dict]: ...
 
 
-class SqliteStore:
-    def __init__(self, path: str):
-        self.path = path
-        self.conn = sqlite3.connect(path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.executescript(SCHEMA)
+class SqlStore:
+    """All business rules live here, independent of the database engine."""
+
+    def __init__(self, db: Db):
+        self.db = db
+
+    def _one(self, sql: str, params=()):
+        rows = self.db.run(sql, params)
+        return rows[0] if rows else None
 
     # ---- reads -------------------------------------------------------------------------
     def get_order(self, order_id: str) -> dict:
-        row = self.conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        row = self._one("SELECT * FROM orders WHERE id = ?", (order_id,))
         if row is None:
             raise StoreError(f"Order {order_id!r} does not exist.")
-        items = self.conn.execute(
+        items = self.db.run(
             "SELECT oi.product_id, p.name, oi.qty, oi.unit_price, p.refundable "
-            "FROM order_items oi JOIN products p ON p.id = oi.product_id WHERE oi.order_id = ?",
-            (order_id,),
-        ).fetchall()
-        refund = self.conn.execute(
-            "SELECT id, amount, status FROM refund_requests WHERE order_id = ?", (order_id,)
-        ).fetchone()
+            "FROM order_items oi JOIN products p ON p.id = oi.product_id "
+            "WHERE oi.order_id = ? ORDER BY oi.product_id", (order_id,))
+        refund = self._one(
+            "SELECT id, amount, status FROM refund_requests WHERE order_id = ?", (order_id,))
         return {
             "order_id": row["id"], "customer_id": row["customer_id"], "status": row["status"],
             "total": row["total"], "ordered_at": row["ordered_at"],
@@ -101,7 +82,7 @@ class SqliteStore:
         }
 
     def get_customer(self, customer_id: str) -> dict:
-        row = self.conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+        row = self._one("SELECT * FROM customers WHERE id = ?", (customer_id,))
         if row is None:
             raise StoreError(f"Customer {customer_id!r} does not exist.")
         return dict(row)
@@ -110,20 +91,17 @@ class SqliteStore:
         if not email and not name:
             raise StoreError("Provide an email or a name to search for.")
         if email:
-            rows = self.conn.execute(
-                "SELECT * FROM customers WHERE lower(email) = lower(?) LIMIT 5", (email.strip(),)
-            ).fetchall()
+            rows = self.db.run(
+                "SELECT * FROM customers WHERE lower(email) = lower(?) LIMIT 5", (email.strip(),))
         else:
             like = f"%{name.strip().lower()}%"  # type: ignore[union-attr]
-            rows = self.conn.execute(
-                "SELECT * FROM customers WHERE lower(name) LIKE ? ORDER BY name LIMIT 5", (like,)
-            ).fetchall()
+            rows = self.db.run(
+                "SELECT * FROM customers WHERE lower(name) LIKE ? ORDER BY name LIMIT 5", (like,))
         out = []
         for r in rows:
-            orders = self.conn.execute(
+            orders = self.db.run(
                 "SELECT id, status, total, ordered_at FROM orders WHERE customer_id = ? "
-                "ORDER BY ordered_at DESC LIMIT 5", (r["id"],),
-            ).fetchall()
+                "ORDER BY ordered_at DESC LIMIT 5", (r["id"],))
             out.append({
                 "customer_id": r["id"], "name": r["name"], "email": r["email"], "tier": r["tier"],
                 "recent_orders": [
@@ -134,7 +112,7 @@ class SqliteStore:
         return out
 
     def list_products(self) -> list[dict]:
-        rows = self.conn.execute("SELECT * FROM products ORDER BY id").fetchall()
+        rows = self.db.run("SELECT * FROM products ORDER BY id")
         return [dict(r) | {"refundable": bool(r["refundable"])} for r in rows]
 
     # ---- writes ------------------------------------------------------------------------
@@ -162,50 +140,69 @@ class SqliteStore:
             raise StoreError(
                 f"Amount {amount:.2f} exceeds the refundable portion {refundable_total:.2f}; "
                 "non-refundable items are excluded.")
-        cur = self.conn.execute(
+        row = self.db.run(
             "INSERT INTO refund_requests (order_id, amount, reason, status, created_at) "
-            "VALUES (?, ?, ?, 'pending', ?)", (order_id, round(amount, 2), reason, now_iso()))
-        self.conn.commit()
-        return {"request_id": rid(cur.lastrowid), "order_id": order_id,
+            "VALUES (?, ?, ?, 'pending', ?) RETURNING id",
+            (order_id, round(amount, 2), reason, now_iso()))[0]
+        self.db.commit()
+        return {"request_id": rid(row["id"]), "order_id": order_id,
                 "amount": round(amount, 2), "status": "pending"}
+
+    def get_refund(self, request_id: str) -> dict:
+        n = parse_rid(request_id)
+        row = self._one("SELECT * FROM refund_requests WHERE id = ?", (n,))
+        if row is None:
+            raise StoreError(f"Refund request {request_id} does not exist.")
+        return {"request_id": request_id, "order_id": row["order_id"], "amount": row["amount"],
+                "reason": row["reason"], "status": row["status"],
+                "approved_by": row["approved_by"], "created_at": row["created_at"]}
+
+    def list_refunds(self, status: str | None = None) -> list[dict]:
+        rows = self.db.run(
+            "SELECT id FROM refund_requests " + ("WHERE status = ? " if status else "")
+            + "ORDER BY id", (status,) if status else ())
+        return [self.get_refund(rid(r["id"])) for r in rows]
 
     def decide_refund(self, request_id: str, approve: bool, approver: str) -> dict:
         """Used by the admin HTTP endpoint only. Deliberately NOT exposed as an MCP tool."""
-        n = parse_rid(request_id)
-        row = self.conn.execute("SELECT * FROM refund_requests WHERE id = ?", (n,)).fetchone()
-        if row is None:
-            raise StoreError(f"Refund request {request_id} does not exist.")
-        if row["status"] != "pending":
-            raise StoreError(f"Refund request {request_id} is already {row['status']}.")
+        current = self.get_refund(request_id)
+        if current["status"] != "pending":
+            raise StoreError(f"Refund request {request_id} is already {current['status']}.")
         status = "approved" if approve else "rejected"
-        self.conn.execute(
-            "UPDATE refund_requests SET status = ?, approved_by = ? WHERE id = ?",
-            (status, approver, n))
-        self.conn.commit()
+        self.db.run("UPDATE refund_requests SET status = ?, approved_by = ? WHERE id = ?",
+                    (status, approver, parse_rid(request_id)))
+        self.db.commit()
         return {"request_id": request_id, "status": status, "approved_by": approver}
 
     def execute_refund(self, request_id: str) -> dict:
-        n = parse_rid(request_id)
-        row = self.conn.execute("SELECT * FROM refund_requests WHERE id = ?", (n,)).fetchone()
-        if row is None:
-            raise StoreError(f"Refund request {request_id} does not exist.")
-        if row["status"] != "approved":
+        current = self.get_refund(request_id)
+        if current["status"] != "approved":
             raise StoreError(
-                f"Refund request {request_id} is {row['status']!r}; "
+                f"Refund request {request_id} is {current['status']!r}; "
                 "it can only be executed after a human approves it.")
         # Refunds are a DB state change only (no payment provider is connected).
-        self.conn.execute("UPDATE refund_requests SET status = 'executed' WHERE id = ?", (n,))
-        self.conn.execute("UPDATE orders SET status = 'refunded' WHERE id = ?", (row["order_id"],))
-        self.conn.commit()
-        return {"request_id": request_id, "order_id": row["order_id"],
-                "amount": row["amount"], "status": "executed"}
+        self.db.run("UPDATE refund_requests SET status = 'executed' WHERE id = ?",
+                    (parse_rid(request_id),))
+        self.db.run("UPDATE orders SET status = 'refunded' WHERE id = ?", (current["order_id"],))
+        self.db.commit()
+        return {"request_id": request_id, "order_id": current["order_id"],
+                "amount": current["amount"], "status": "executed"}
 
     def log_to_crm(self, customer_id: str, summary: str, outcome: str) -> dict:
         self.get_customer(customer_id)
         if len(summary) > 500:
             raise StoreError(f"Summary is {len(summary)} characters; the limit is 500.")
-        cur = self.conn.execute(
-            "INSERT INTO crm_log (customer_id, summary, outcome, created_at) VALUES (?,?,?,?)",
-            (customer_id, summary, outcome, now_iso()))
-        self.conn.commit()
-        return {"log_id": f"CRM-{cur.lastrowid:04d}", "customer_id": customer_id}
+        row = self.db.run(
+            "INSERT INTO crm_log (customer_id, summary, outcome, created_at) "
+            "VALUES (?,?,?,?) RETURNING id", (customer_id, summary, outcome, now_iso()))[0]
+        self.db.commit()
+        return {"log_id": f"CRM-{row['id']:04d}", "customer_id": customer_id}
+
+    def list_crm(self, limit: int = 50) -> list[dict]:
+        return [dict(r) for r in self.db.run(
+            "SELECT * FROM crm_log ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+class SqliteStore(SqlStore):
+    def __init__(self, path: str):
+        super().__init__(SqliteDb(path))

@@ -12,7 +12,7 @@ import os
 from mcp.server.fastmcp import FastMCP
 
 from . import policies
-from .store import SqliteStore, Store
+from .store import Store
 
 TIERS = ("read", "write", "sensitive")
 
@@ -52,11 +52,18 @@ _store: Store | None = None
 def get_store() -> Store:
     global _store
     if _store is None:
-        path = os.environ.get("NORTHWIND_DB", "northwind.db")
-        if not os.path.exists(path):
-            from .seed import seed
-            seed(path)
-        _store = SqliteStore(path)
+        from .db import connect
+        from .seed import seed
+        from .store import SqlStore
+
+        target = os.environ.get("DATABASE_URL") or os.environ.get("NORTHWIND_DB", "northwind.db")
+        is_pg = target.startswith(("postgresql://", "postgres://"))
+        if not is_pg and not os.path.exists(target):
+            seed(target)
+        db = connect(target)
+        if is_pg and not db.run("SELECT 1 FROM customers LIMIT 1"):
+            seed(target)
+        _store = SqlStore(db)
     return _store
 
 
