@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import uuid
@@ -55,6 +56,29 @@ def short(text: str, n: int = 240) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+def tool_headline(name: str, ok: bool, text: str) -> dict:
+    """A one-line, human-readable result for the timeline (plus the refusal code on errors)."""
+    if not ok:
+        msg = text.removeprefix(f"Error executing tool {name}: ").removeprefix("Error: ")
+        m = re.match(r"\[(\w+)\]\s*(.*)", msg, flags=re.S)
+        return {"headline": short(m.group(2) if m else msg, 160), "code": m.group(1) if m else None}
+    try:  # display-only: never let a summary break the stream
+        data = json.loads(text)
+        if name == "get_order":
+            line = f"{data['status'].replace('_', ' ')} · ${data['total']:.2f}"
+        elif name == "search_policies":
+            line = ", ".join(f"{r['source']} {r['clause']}" for r in data["results"])
+        elif name == "create_refund_request":
+            line = f"{data['request_id']} · ${data['amount']:.2f} · pending approval"
+        elif name == "search_customers":
+            line = f"{len(data)} match(es)"
+        else:
+            line = short(text, 120)
+    except (ValueError, KeyError, TypeError):
+        line = short(text, 120)
+    return {"headline": line, "code": None}
+
+
 def create_app(runtime_factory=None) -> FastAPI:
     """`runtime_factory` is an async context manager yielding an object with `.graph`.
     Tests pass a fake; production uses runtime.open_runtime."""
@@ -74,7 +98,8 @@ def create_app(runtime_factory=None) -> FastAPI:
         db.close()
 
     app = FastAPI(title="Northwind Support Agent API", version="0.1.0", lifespan=lifespan)
-    origins = os.environ.get("WEB_ORIGINS", "http://localhost:3000").split(",")
+    origins = os.environ.get(
+        "WEB_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
     app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in origins],
                        allow_methods=["*"], allow_headers=["*"])
 
@@ -125,8 +150,21 @@ def create_app(runtime_factory=None) -> FastAPI:
                 refund = app.state.store.get_refund(pending["request_id"])
             except StoreError:
                 refund = None
-        return {"thread_id": thread_id, "status": "awaiting_approval" if waiting else "idle",
-                "messages": messages, "pending_refund": refund}
+        latest = app.state.db.run(
+            "SELECT request_id FROM api_pending WHERE thread_id = ? ORDER BY request_id DESC",
+            (thread_id,))
+        decided = None
+        if latest:
+            try:
+                decided = app.state.store.get_refund(latest[0]["request_id"])
+            except StoreError:
+                decided = None
+        # `next` is non-empty while the graph still has work to do. Without this, the moment
+        # after a manager decides would look "idle" although the reply is not written yet.
+        working = bool(getattr(state, "next", ())) and not waiting
+        status = "awaiting_approval" if waiting else "working" if working else "idle"
+        return {"thread_id": thread_id, "status": status,
+                "messages": messages, "pending_refund": refund, "refund": decided}
 
     # ---- public --------------------------------------------------------------------
     @app.get("/health")
@@ -149,8 +187,12 @@ def create_app(runtime_factory=None) -> FastAPI:
             app.state.db.run("INSERT INTO api_threads VALUES (?,?,?)",
                              (thread_id, customer_id, now_iso()))
             app.state.db.commit()
-        elif (await thread_view(thread_id, customer_id))["status"] == "awaiting_approval":
-            raise HTTPException(409, "This conversation is waiting for a manager's decision.")
+        else:
+            current = (await thread_view(thread_id, customer_id))["status"]
+            if current == "awaiting_approval":
+                raise HTTPException(409, "This conversation is waiting for a manager's decision.")
+            if current == "working":
+                raise HTTPException(409, "The previous request is still being processed.")
 
         async def events() -> AsyncIterator[str]:
             yield sse("start", {"thread_id": thread_id})
@@ -175,9 +217,10 @@ def create_app(runtime_factory=None) -> FastAPI:
                                     yield sse("tool_start", {"id": c["id"], "name": c["name"],
                                                              "args": c["args"]})
                             elif isinstance(m, ToolMessage):
-                                yield sse("tool_end", {"id": m.tool_call_id, "name": m.name,
-                                                       "ok": m.status != "error",
-                                                       "summary": short(m.content)})
+                                ok = m.status != "error"
+                                yield sse("tool_end", {
+                                    "id": m.tool_call_id, "name": m.name, "ok": ok,
+                                    **tool_headline(m.name, ok, str(m.content))})
                             elif isinstance(m, AIMessage) and node == "respond":
                                 yield sse("message", {
                                     "text": m.content,

@@ -24,9 +24,11 @@ class FakeGraph:
         yield {"respond": {"messages": [AIMessage(content="Your order is on its way.",
                                                   additional_kwargs={"citations": []})]}}
 
+    next_nodes: tuple = ()
+
     async def aget_state(self, config):
         return SimpleNamespace(values={"messages": [HumanMessage("hi"), AIMessage("Hello!")]},
-                               tasks=[])
+                               tasks=[], next=self.next_nodes)
 
     async def ainvoke(self, payload, config):
         self.resumed.append(config["configurable"]["thread_id"])
@@ -75,7 +77,7 @@ def test_chat_streams_events_in_order(client):
                      "message", "done"]
     events = dict((e, d) for e, d in parse(r.text))
     assert events["tool_start"]["name"] == "get_order"
-    assert events["tool_end"]["ok"] is True
+    assert events["tool_end"]["ok"] is True and "headline" in events["tool_end"]
     assert events["message"]["text"] == "Your order is on its way."
 
 
@@ -141,3 +143,30 @@ def test_admin_crm_and_unknown_refund(client):
     assert client.get("/admin/crm", headers=ADMIN).json()[0]["customer_id"] == "C003"
     r = client.post("/admin/refunds/RF-9999/decision", json={"approve": True}, headers=ADMIN)
     assert r.status_code == 404
+
+
+def test_tool_headlines_are_short_and_carry_refusal_codes():
+    from northwind.api import tool_headline
+
+    assert tool_headline("get_order", True, '{"status": "damage_reported", "total": 72.0}')[
+        "headline"] == "damage reported · $72.00"
+    refused = tool_headline(
+        "create_refund_request", False,
+        "Error executing tool create_refund_request: [outside_window] Order NW-1002 was "
+        "delivered 45 days ago, outside the 30-day refund window (refund policy, section 1).")
+    assert refused["code"] == "outside_window" and "45 days ago" in refused["headline"]
+    assert "[" not in refused["headline"]
+    # unexpected shapes fall back to the raw text instead of raising
+    assert tool_headline("get_order", True, '{"status": "ok"}')["headline"] == '{"status": "ok"}'
+    assert tool_headline("get_order", True, "not json")["headline"] == "not json"
+
+
+def test_thread_is_working_not_idle_while_the_graph_still_runs(client):
+    tid = parse(client.post("/chat", json={"message": "hi"}, headers=CUSTOMER).text)[0][1][
+        "thread_id"]
+    client.graph.next_nodes = ("execute",)  # decision recorded, graph resumed, reply not written
+    assert client.get(f"/threads/{tid}", headers=CUSTOMER).json()["status"] == "working"
+    r = client.post("/chat", json={"message": "again", "thread_id": tid}, headers=CUSTOMER)
+    assert r.status_code == 409
+    client.graph.next_nodes = ()
+    assert client.get(f"/threads/{tid}", headers=CUSTOMER).json()["status"] == "idle"
