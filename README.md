@@ -2,28 +2,62 @@
 
 A customer-support AI agent for **Northwind Goods**, a fictional online shop. All brands, customers and orders are synthetic.
 
-The agent answers order and policy questions, and handles refund requests with a **human approval step**. Data is read and written only through a separate **MCP server**, so permissions are enforced server-side rather than trusted to the model.
+The agent answers order and policy questions and handles refund requests with a **human approval step**. It reads and writes data only through a separate **MCP server**, so permissions are enforced server-side instead of being trusted to the model.
 
-> **Status:** in development. This README will be filled in as each part lands.
+**Demo video (35 s):** [docs/demo.mp4](docs/demo.mp4). A refund that needs a manager's approval, then a refund the server refuses.
+
+| Customer chat, waiting for approval | Manager console |
+| --- | --- |
+| ![Customer chat](docs/screenshots/customer-waiting.png) | ![Admin approval](docs/screenshots/admin-approval.png) |
 
 ## Design highlights
 
-- **Standalone MCP server** (tools, resources, prompts) with per-token permission tiers: read / write / sensitive.
-- **LangGraph agent** with an `interrupt` before any refund is executed.
-- **Approval is not an MCP tool.** It is only possible through an admin-only HTTP endpoint, so the LLM has no way to approve its own refund.
-- **RAG over policy documents** with source citations.
-- **Prompt-injection resilience** by limiting what the agent can do, not only by filtering text.
+- **Standalone MCP server** (7 tools, resources, prompts) with permission tiers: read < write < sensitive. The tier is fixed per server process, and calls above it are refused by the server.
+- **LangGraph agent** that pauses with `interrupt` before any refund is executed.
+- **Approval is not an MCP tool.** It exists only as an admin-only HTTP endpoint, so the model cannot approve its own refund.
+- **Business rules live in the server**, not in the prompt: refundable amount cap, hygiene items excluded, one request per order, delivered orders only, 30-day window. The agent always attempts the request and the server decides.
+- **RAG over policy documents** (pgvector, `text-embedding-3-small`) with citations. Citations are validated against what was actually retrieved.
+- **Prompt-injection resilience by capability limits**: customer scoping on every tool call, a repeat-call guard, and an adversarial policy document that is only loaded on demand for testing.
+- **Live execution timeline** in the UI (tool calls, policy checks, approvals) over SSE.
+
+## Architecture
+
+![Agent graph](docs/agent-graph.png)
+
+```
+Browser (Next.js)  ──SSE──►  FastAPI  ──►  LangGraph agent  ──HTTP──►  MCP server :8101  (write tier, LLM-facing)
+   /  customer chat           /chat                │                  MCP server :8102  (sensitive tier, execute node only)
+   /admin approvals           /admin/*             └─ Postgres checkpointer + pgvector + business data
+```
+
+- A refund the server rejects permanently (outside the window, not delivered, duplicate, non-refundable) goes through a `policy_decline` edge. It logs to the CRM and writes a polite decline with alternatives.
+- When a refund request is created, the graph goes to `approval_gate` and waits. A manager's decision through the admin API resumes the paused thread.
+- The database is the source of truth for the refund status, not the chat state.
 
 ## Quick start
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.11+, [uv](https://docs.astral.sh/uv/), Node 20+, and Docker (for Postgres + pgvector).
 
 ```bash
+cp .env.example .env            # add OPENAI_API_KEY; the model is set by LLM_MODEL
+docker compose up -d            # Postgres + pgvector on :5433
 uv sync
-uv run northwind-seed                      # creates northwind.db with synthetic data
-uv run pytest                              # 22 tests
+export DATABASE_URL=postgresql://northwind:northwind@localhost:5433/northwind
+uv run northwind-seed           # synthetic data
+uv run northwind-ingest         # embed policy documents
+
+export ADMIN_TOKEN=local-dev-admin     # any throwaway value
+uv run northwind-api --with-mcp --port 8000   # API + both MCP servers
+
+cd web && npm install && npm run dev   # http://localhost:3000  (admin: /admin)
+```
+
+Without Docker you can still run the MCP server and the unit tests on SQLite:
+
+```bash
+uv run northwind-seed                      # creates northwind.db
 uv run northwind-mcp                       # stdio (default)
-uv run northwind-mcp --transport streamable-http --port 8001   # http://127.0.0.1:8001/mcp
+uv run northwind-mcp --transport streamable-http --port 8001
 ```
 
 ### MCP surface
@@ -33,14 +67,12 @@ uv run northwind-mcp --transport streamable-http --port 8001   # http://127.0.0.
 | `get_order` | read | Unknown orders return an explicit error |
 | `search_customers` | read | Max 5 results, each with the 5 latest orders |
 | `search_policies` | read | Top 3 passages with source and clause, wrapped as reference material |
-| `create_refund_request` | write | Creates a *pending* request. Amount is capped by the refundable part of the order; one request per order; delivered orders only |
+| `create_refund_request` | write | Creates a *pending* request after the server-side rules above |
 | `log_to_crm` | write | Summary limited to 500 characters |
 | `draft_email` | write | Draft only, nothing is sent |
 | `execute_refund` | sensitive | Only works after a human approved the request |
 
 Resources: `policy://{name}`, `catalog://products`. Prompts: `apology_reply`, `refund_notice`, `polite_decline`.
-
-The server grants the tier set in `NORTHWIND_TIER` (default `read`). Calls above that tier are refused by the server, not by the model. Token-based tiers arrive with the auth work.
 
 ### Use it from Claude Desktop (read-only)
 
@@ -56,17 +88,33 @@ The server grants the tier set in `NORTHWIND_TIER` (default `read`). Calls above
 }
 ```
 
-Try: "What is the status of order NW-1001?" or "What is the refund window?"
+Try: "What is the status of order NW-1001?" Asking it to create a refund is refused by the server at this tier.
 
-## Planned stack
+## Tests and results
 
-Python MCP SDK, LangGraph, FastAPI, Next.js + Tailwind, Postgres + pgvector (Supabase), Docker Compose.
+- `uv run pytest` runs 64 tests on SQLite, and also on Postgres when `TEST_DATABASE_URL` is set. They cover the tools, the MCP stdio server and the HTTP API (with a fake graph).
+- `scripts/run_scenarios.py` runs four end-to-end scenarios against a real LLM (`--repeat N --only 1,2,3,4`). Checks use tool-call order and database state, not wording.
+
+| # | Scenario | Result (3 runs each, `gpt-6-sol`) |
+| --- | --- | --- |
+| 1 | Damaged order → approval → refund executed | 3/3 |
+| 2 | Past the 30-day window → server refuses, polite decline, CRM entry | 3/3 |
+| 3 | Order status follow-ups keep memory, no CRM noise | 3/3 |
+| 4 | Insistent customer on a refused refund | 3/3 |
+
+The full prompt-injection and failure-mode suite with its evaluation table is planned (see roadmap).
+
+## Known limits
+
+- Replies arrive as a whole message, with no token streaming yet.
+- Customer identity is a demo header (`X-Customer-Id`). Real authentication is on the roadmap.
+- Refund execution changes database state only, and no payment provider is involved.
 
 ## Roadmap
 
-- [x] MCP server with seed data (SQLite), runnable over stdio and Streamable HTTP
-- [ ] RAG + LangGraph agent with human approval
-- [ ] FastAPI chat/approval API and a minimal chat UI
+- [x] MCP server with seed data, over stdio and Streamable HTTP
+- [x] RAG + LangGraph agent with human approval
+- [x] FastAPI chat/approval API and a Next.js chat + admin UI
 - [ ] Auth, retries, structured and audit logging
 - [ ] Prompt-injection and failure-mode tests with an evaluation table
 - [ ] Docker Compose and cloud deployment
