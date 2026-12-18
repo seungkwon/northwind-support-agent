@@ -118,6 +118,7 @@ def seed(target: str) -> None:
         for r in rows:
             db.run(f"INSERT INTO {table} VALUES ({marks})", r)
     db.commit()
+    db.close()
 
 
 def main() -> None:
@@ -128,6 +129,7 @@ def main() -> None:
     db = connect(target)
     counts = {t: db.run(f"SELECT count(*) AS n FROM {t}")[0]["n"]
               for t in ("customers", "products", "orders", "order_items")}
+    db.close()
     shown = target.split("@")[-1] if "@" in target else target
     print(f"Seeded {shown}: {counts}")
 

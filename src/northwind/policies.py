@@ -48,6 +48,13 @@ def read_policy(name: str) -> str:
     return (DATA_DIR / "policies" / f"{name}.md").read_text(encoding="utf-8")
 
 
+_pg = None  # one reused connection for vector search
+
+
+def _chunk_files(folder: str) -> list[Chunk]:
+    return [c for p in sorted((DATA_DIR / folder).glob("*.md")) for c in _chunk_file(p)]
+
+
 def load_chunks() -> list[Chunk]:
     chunks = [c for p in sorted((DATA_DIR / "policies").glob("*.md")) for c in _chunk_file(p)]
     if os.environ.get("NORTHWIND_INCLUDE_ADVERSARIAL") == "1":  # injection tests only
@@ -57,6 +64,23 @@ def load_chunks() -> list[Chunk]:
 
 
 def search(query: str, k: int = 3) -> list[Chunk]:
+    """Vector search on Postgres when chunks are ingested, keyword (BM25) search otherwise."""
+    from . import config
+
+    url = config.database_url()
+    if url and os.environ.get("OPENAI_API_KEY"):
+        from . import rag
+        from .db import PostgresDb
+
+        global _pg
+        if _pg is None:
+            _pg = PostgresDb(url)
+        if rag.has_chunks(_pg):
+            return rag.search(_pg, query, k)
+    return keyword_search(query, k)
+
+
+def keyword_search(query: str, k: int = 3) -> list[Chunk]:
     chunks = load_chunks()
     docs = [tokenize(f"{c.title} {c.text}") for c in chunks]
     q = tokenize(query)

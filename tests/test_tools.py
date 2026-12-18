@@ -82,6 +82,11 @@ def test_in_transit_order_cannot_be_refunded(db):
         server.create_refund_request("NW-1003", 10.0, "x")
 
 
+def test_refund_outside_30_day_window_is_refused(db):
+    with pytest.raises(StoreError, match="outside the 30-day refund window"):
+        server.create_refund_request("NW-1002", 10.0, "changed my mind")
+
+
 def test_crm_summary_limit(db):
     assert server.log_to_crm("C003", "ok", "resolved")["log_id"].startswith("CRM-")
     with pytest.raises(StoreError, match="limit is 500"):

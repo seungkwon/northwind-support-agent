@@ -21,6 +21,7 @@ dev = ["pytest>=8", "ruff>=0.6"]
 [project.scripts]
 northwind-seed = "northwind.seed:main"
 northwind-mcp = "northwind.server:main"
+northwind-ingest = "northwind.rag:main"
 
 [build-system]
 requires = ["hatchling"]

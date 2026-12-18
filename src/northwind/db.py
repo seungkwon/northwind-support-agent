@@ -42,6 +42,7 @@ class Db(Protocol):
     def run(self, sql: str, params: Sequence[Any] = ()) -> list[Mapping[str, Any]]: ...
     def commit(self) -> None: ...
     def reset_schema(self) -> None: ...
+    def close(self) -> None: ...
 
 
 class SqliteDb:
@@ -65,6 +66,9 @@ class SqliteDb:
             self.conn.execute(f"DELETE FROM {t}")
         self.conn.commit()
 
+    def close(self):
+        self.conn.close()
+
 
 class PostgresDb:
     dialect = "postgres"
@@ -74,15 +78,28 @@ class PostgresDb:
         from psycopg.rows import dict_row
 
         self.conn = psycopg.connect(url, row_factory=dict_row)
+        self._writing = False
         self.conn.execute(POSTGRES_SCHEMA)
         self.conn.commit()
 
     def run(self, sql, params=()):
         cur = self.conn.execute(sql.replace("?", "%s"), tuple(params))
-        return list(cur.fetchall()) if cur.description else []
+        rows = list(cur.fetchall()) if cur.description else []
+        if sql.lstrip().upper().startswith("SELECT"):
+            # Do not sit "idle in transaction" after a read: that holds locks and blocks
+            # TRUNCATE/DDL elsewhere. Writes stay in one transaction until commit().
+            if not self._writing:
+                self.conn.commit()
+        else:
+            self._writing = True
+        return rows
 
     def commit(self):
         self.conn.commit()
+        self._writing = False
+
+    def close(self):
+        self.conn.close()
 
     def reset_schema(self):
         self.conn.execute(f"TRUNCATE {', '.join(TABLES)} RESTART IDENTITY CASCADE")
