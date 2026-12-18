@@ -27,13 +27,17 @@ CREATE TABLE IF NOT EXISTS refund_requests (
 CREATE TABLE IF NOT EXISTS crm_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id TEXT NOT NULL REFERENCES customers(id),
   summary TEXT NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS api_threads (
+  thread_id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS api_pending (
+  request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, customer_id TEXT NOT NULL);
 """
 
 POSTGRES_SCHEMA = (SQLITE_SCHEMA
                    .replace("REAL", "DOUBLE PRECISION")
                    .replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY"))
 
-TABLES = ("crm_log", "refund_requests", "order_items", "orders", "products", "customers")
+TABLES = ("api_pending", "api_threads", "crm_log", "refund_requests", "order_items", "orders", "products", "customers")
 
 
 class Db(Protocol):

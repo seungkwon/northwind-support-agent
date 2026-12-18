@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Customer-support AI agent over a custom MCP server (fictional shop, synthetic data)"
 requires-python = ">=3.11"
 dependencies = [
+  "fastapi>=0.168.3",
   "langchain-anthropic>=1.9.1",
   "langchain-mcp-adapters>=0.3.2",
   "langchain-openai>=1.8.11",
@@ -22,6 +23,7 @@ dev = ["pytest>=8", "ruff>=0.6"]
 northwind-seed = "northwind.seed:main"
 northwind-mcp = "northwind.server:main"
 northwind-ingest = "northwind.rag:main"
+northwind-api = "northwind.api:main"
 
 [build-system]
 requires = ["hatchling"]
