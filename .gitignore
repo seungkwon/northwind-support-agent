@@ -1,0 +1,34 @@
+# Internal planning / strategy notes (not for the public repo)
+/Northwind Support Agent 구현 계획서.md
+/docs/internal/
+/notes/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node
+node_modules/
+.next/
+dist/
+
+# Local data / OS / editor
+*.sqlite
+*.sqlite3
+*.db
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
