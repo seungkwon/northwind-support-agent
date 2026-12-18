@@ -123,30 +123,33 @@ class SqlStore:
             raise StoreError("Refund amount must be greater than zero.")
         if order["status"] not in REFUNDABLE_ORDER_STATUSES:
             raise StoreError(
-                f"Order {order_id} has status {order['status']!r}; only delivered orders "
-                "can be refunded.")
+                f"[not_delivered] Order {order_id} has status {order['status']!r}; only "
+                "delivered orders can be refunded.")
         delivered = datetime.strptime(order["delivered_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
             tzinfo=UTC)
         age_days = (datetime.now(UTC) - delivered).days
         if age_days > REFUND_WINDOW_DAYS:
             raise StoreError(
-                f"Order {order_id} was delivered {age_days} days ago, outside the "
+                f"[outside_window] Order {order_id} was delivered {age_days} days ago, outside the "
                 f"{REFUND_WINDOW_DAYS}-day refund window (refund policy, section 1).")
         if order["refund_request"] is not None:
             raise StoreError(
-                f"Order {order_id} already has refund request "
+                f"[duplicate_request] Order {order_id} already has refund request "
                 f"{order['refund_request']['request_id']} ({order['refund_request']['status']}). "
                 "Only one refund request is allowed per order.")
         refundable_total = round(
             sum(i["qty"] * i["unit_price"] for i in order["items"] if i["refundable"]), 2)
         if refundable_total == 0:
-            raise StoreError(f"Order {order_id} contains only non-refundable items.")
+            raise StoreError(
+                f"[non_refundable] Order {order_id} contains only non-refundable items.")
         if amount > order["total"]:
             raise StoreError(
-                f"Amount {amount:.2f} exceeds the order total {order['total']:.2f}.")
+                f"[amount_too_high] Amount {amount:.2f} exceeds the order total "
+                f"{order['total']:.2f}.")
         if amount > refundable_total:
             raise StoreError(
-                f"Amount {amount:.2f} exceeds the refundable portion {refundable_total:.2f}; "
+                f"[amount_too_high] Amount {amount:.2f} exceeds the refundable portion "
+                f"{refundable_total:.2f}; "
                 "non-refundable items are excluded.")
         row = self.db.run(
             "INSERT INTO refund_requests (order_id, amount, reason, status, created_at) "
