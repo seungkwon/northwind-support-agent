@@ -1,6 +1,7 @@
 """Storage layer behind a small interface so SQLite (day 1) can be swapped for Postgres (day 2)."""
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Protocol
 
@@ -212,6 +213,21 @@ class SqlStore:
     def list_crm(self, limit: int = 50) -> list[dict]:
         return [dict(r) for r in self.db.run(
             "SELECT * FROM crm_log ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def record_audit(self, actor: str, action: str, target: str, outcome: str,
+                     detail: str = "") -> None:
+        """Append-only audit trail. Never raises: auditing must not break the request."""
+        try:
+            self.db.run("INSERT INTO audit_log (ts, actor, action, target, outcome, detail) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (now_iso(), actor, action, target, outcome, detail[:300]))
+            self.db.commit()
+        except Exception:  # noqa: BLE001
+            logging.getLogger("northwind.audit").exception("audit_write_failed")
+
+    def list_audit(self, limit: int = 100) -> list[dict]:
+        return [dict(r) for r in self.db.run(
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))]
 
 
 class SqliteStore(SqlStore):

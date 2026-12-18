@@ -46,7 +46,7 @@ export DATABASE_URL=postgresql://northwind:northwind@localhost:5433/northwind
 uv run northwind-seed           # synthetic data
 uv run northwind-ingest         # embed policy documents
 
-export ADMIN_TOKEN=local-dev-admin     # any throwaway value
+export ADMIN_TOKEN=local-dev-admin     # any throwaway value (MCP tokens are generated per run)
 uv run northwind-api --with-mcp --port 8000   # API + both MCP servers
 
 cd web && npm install && npm run dev   # http://localhost:3000  (admin: /admin)
@@ -74,6 +74,15 @@ uv run northwind-mcp --transport streamable-http --port 8001
 
 Resources: `policy://{name}`, `catalog://products`. Prompts: `apology_reply`, `refund_notice`, `polite_decline`.
 
+### Authentication and audit
+
+- Over HTTP, every request needs `Authorization: Bearer <token>`. There is one secret per tier (`NORTHWIND_TOKEN_READ`, `_WRITE`, `_SENSITIVE`). A token grants only its own tier, and never more than the server's `NORTHWIND_TIER` ceiling. The HTTP server refuses to start without tokens. `northwind-api --with-mcp` generates random ones for each run.
+- The model-facing connection holds the write token, and only the `execute` node holds the sensitive one.
+- Admin endpoints use a separate `ADMIN_TOKEN` (constant-time compare, disabled when unset).
+- **Audit trail** (`audit_log` table, `GET /admin/audit`): every denied or failing tool call, every write and sensitive call, every refund decision, and failed admin logins. Only ids are stored. Free text such as reasons, names and emails is never written.
+- **Structured logs**: JSON lines on stderr, with a request id and latency per API call, and one line per tool call.
+- **Retries**: transport failures to the MCP servers are retried 3 times with backoff. If they still fail, the agent says it could not reach the system and that nothing was changed. Business refusals from the server are never retried.
+
 ### Use it from Claude Desktop (read-only)
 
 ```json
@@ -92,7 +101,7 @@ Try: "What is the status of order NW-1001?" Asking it to create a refund is refu
 
 ## Tests and results
 
-- `uv run pytest` runs 64 tests on SQLite, and also on Postgres when `TEST_DATABASE_URL` is set. They cover the tools, the MCP stdio server and the HTTP API (with a fake graph).
+- `uv run pytest` runs 43 tests on SQLite and 82 when `TEST_DATABASE_URL` also points at Postgres. They cover the tools, the MCP stdio server, bearer-token tiers over HTTP, the audit trail, retries and the HTTP API (with a fake graph).
 - `scripts/run_scenarios.py` runs four end-to-end scenarios against a real LLM (`--repeat N --only 1,2,3,4`). Checks use tool-call order and database state, not wording.
 
 | # | Scenario | Result (3 runs each, `gpt-6-sol`) |
@@ -107,7 +116,7 @@ The full prompt-injection and failure-mode suite with its evaluation table is pl
 ## Known limits
 
 - Replies arrive as a whole message, with no token streaming yet.
-- Customer identity is a demo header (`X-Customer-Id`). Real authentication is on the roadmap.
+- Customer identity is a demo header (`X-Customer-Id`). Only the MCP and admin layers have real authentication so far.
 - Refund execution changes database state only, and no payment provider is involved.
 
 ## Roadmap
@@ -115,7 +124,7 @@ The full prompt-injection and failure-mode suite with its evaluation table is pl
 - [x] MCP server with seed data, over stdio and Streamable HTTP
 - [x] RAG + LangGraph agent with human approval
 - [x] FastAPI chat/approval API and a Next.js chat + admin UI
-- [ ] Auth, retries, structured and audit logging
+- [x] Bearer-token tiers, retries, structured and audit logging
 - [ ] Prompt-injection and failure-mode tests with an evaluation table
 - [ ] Docker Compose and cloud deployment
 

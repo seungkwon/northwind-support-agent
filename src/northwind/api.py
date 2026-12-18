@@ -12,11 +12,12 @@ import os
 import re
 import secrets
 import sys
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -25,6 +26,7 @@ from pydantic import BaseModel, Field
 
 from . import config
 from .db import connect
+from .logs import setup_logging
 from .store import SqlStore, StoreError, now_iso
 
 log = logging.getLogger("northwind.api")
@@ -119,6 +121,8 @@ def create_app(runtime_factory=None) -> FastAPI:
             raise HTTPException(503, "Admin endpoints are disabled: ADMIN_TOKEN is not set.")
         given = authorization.removeprefix("Bearer ").strip()
         if not secrets.compare_digest(given.encode(), expected.encode()):
+            app.state.store.record_audit("anonymous", "admin_auth", "admin API", "denied",
+                                         "invalid admin token")
             raise HTTPException(401, "Invalid admin token.")
         return "admin"
 
@@ -258,7 +262,10 @@ def create_app(runtime_factory=None) -> FastAPI:
         try:
             result = app.state.store.decide_refund(request_id, body.approve, who)
         except StoreError as e:
+            app.state.store.record_audit(who, "refund_decision", request_id, "error", str(e))
             raise HTTPException(409 if "already" in str(e) else 404, str(e)) from None
+        app.state.store.record_audit(who, "refund_decision", request_id,
+                                     "approved" if body.approve else "rejected")
         rows = app.state.db.run(
             "SELECT thread_id, customer_id FROM api_pending WHERE request_id = ?", (request_id,))
         if rows:  # let the paused conversation continue in the background
@@ -270,6 +277,25 @@ def create_app(runtime_factory=None) -> FastAPI:
     @app.get("/admin/crm")
     async def admin_crm(limit: int = 50, _: str = Depends(admin)) -> list[dict]:
         return app.state.store.list_crm(max(1, min(limit, 200)))
+
+    @app.get("/admin/audit")
+    async def admin_audit(limit: int = 100, _: str = Depends(admin)) -> list[dict]:
+        return app.state.store.list_audit(max(1, min(limit, 500)))
+
+    @app.middleware("http")
+    async def access_log(request: Request, call_next):
+        rid = uuid.uuid4().hex[:12]
+        t0 = time.perf_counter()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            response.headers["X-Request-Id"] = rid
+            return response
+        finally:  # SSE responses are logged when the stream starts
+            log.info("request", extra={
+                "request_id": rid, "method": request.method, "path": request.url.path,
+                "status": status, "ms": round((time.perf_counter() - t0) * 1000)})
 
     return app
 
@@ -295,11 +321,12 @@ def main() -> None:
     ap.add_argument("--with-mcp", action="store_true",
                     help="also start the two MCP servers (local development)")
     args = ap.parse_args()
+    setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
     if not config.database_url():
         raise SystemExit("Set DATABASE_URL to the Postgres database (docker compose up -d).")
 
     def serve() -> None:
-        server = uvicorn.Server(uvicorn.Config(create_app(), host=args.host, port=args.port))
+        server = uvicorn.Server(uvicorn.Config(create_app(), host=args.host, port=args.port, log_config=None))
         if sys.platform == "win32":  # psycopg's async driver needs the selector loop
             asyncio.run(server.serve(), loop_factory=asyncio.SelectorEventLoop)
         else:

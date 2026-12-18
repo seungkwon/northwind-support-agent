@@ -11,6 +11,7 @@ is not a tool: it arrives through the admin endpoint and is read back from the d
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import date
 from typing import Annotated, Any, Literal, TypedDict
@@ -27,6 +28,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
+from tenacity import (
+    AsyncRetrying,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 AGENT_TOOLS = {"get_order", "search_customers", "search_policies", "create_refund_request"}
 MAX_SAME_CALL = 3
@@ -101,6 +108,11 @@ when you are only asking a question first. Cite policies you relied on by listin
 `citations`. You may only cite from this list: {allowed}. If it is empty, cite nothing."""
 
 
+log = logging.getLogger("northwind.agent")
+TOOL_ATTEMPTS = 3
+RETRY_BASE_S = 0.5
+
+
 def parse_result(raw: Any) -> tuple[bool, str, Any]:
     """MCP tool output -> (ok, text, parsed JSON). Server errors come back as text."""
     if isinstance(raw, list):
@@ -132,12 +144,31 @@ def _transcript(messages: list[BaseMessage]) -> str:
     return "\n".join(lines)
 
 
+async def call_with_retry(table: dict, name: str, args: dict):
+    """Call an MCP tool. Transport failures are retried; the server's own refusals
+    (business rules, permissions) come back as text and are never retried."""
+    try:
+        async for attempt in AsyncRetrying(
+                stop=stop_after_attempt(TOOL_ATTEMPTS), reraise=True,
+                wait=wait_exponential(multiplier=RETRY_BASE_S, max=4),
+                retry=retry_if_exception_type(Exception),
+                before_sleep=lambda rs: log.warning("tool_retry", extra={
+                    "tool": name, "attempt": rs.attempt_number,
+                    "error": type(rs.outcome.exception()).__name__})):
+            with attempt:
+                return parse_result(await table[name].ainvoke(args))
+    except Exception as e:  # noqa: BLE001
+        log.error("tool_unavailable", extra={"tool": name, "error": type(e).__name__})
+        return False, (f"Error: the {name} service did not respond after {TOOL_ATTEMPTS} "
+                       "attempts. Tell the customer you cannot reach the order system "
+                       "right now and have not changed anything."), None
+
+
 def build_graph(llm, agent_tools: dict, exec_tools: dict, checkpointer=None):
     tools = {n: t for n, t in agent_tools.items() if n in AGENT_TOOLS}
     llm_tools = llm.bind_tools(list(tools.values()))
 
-    async def call(table: dict, name: str, args: dict):
-        return parse_result(await table[name].ainvoke(args))
+    call = call_with_retry
 
     # ---- nodes ---------------------------------------------------------------------
     async def classify(state: State, config):

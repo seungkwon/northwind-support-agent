@@ -15,7 +15,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config
+from . import auth, config
 from .agent import build_graph
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,13 +37,14 @@ def _wait(port: int, timeout: float = 30) -> None:
 def mcp_servers() -> Iterator[None]:
     """Start the two MCP servers (write tier for the model, sensitive tier for execution)."""
     procs = []
+    auth.ensure_tokens()  # random per-run secrets unless the environment provides them
     try:
         for tier, port in (("write", AGENT_PORT), ("sensitive", EXEC_PORT)):
             env = {**os.environ, "NORTHWIND_TIER": tier, "PYTHONPATH": str(ROOT / "src")}
             procs.append(subprocess.Popen(
                 [sys.executable, "-m", "northwind.server", "--transport", "streamable-http",
                  "--port", str(port)], env=env, cwd=ROOT,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                stdout=subprocess.DEVNULL))  # stderr: structured logs
         for port in (AGENT_PORT, EXEC_PORT):
             _wait(port)
         yield
@@ -67,8 +68,13 @@ async def open_runtime() -> AsyncIterator[Runtime]:
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from langchain_mcp_adapters.tools import load_mcp_tools
 
-    cfg = {name: {"transport": "streamable_http", "url": f"http://127.0.0.1:{port}/mcp"}
-           for name, port in (("agent", AGENT_PORT), ("exec", EXEC_PORT))}
+    tokens = auth.configured_tokens()
+    # The model-facing connection holds the write token; only the execute node holds the
+    # sensitive one. Each server also caps what its token can do (NORTHWIND_TIER).
+    cfg = {name: {"transport": "streamable_http", "url": f"http://127.0.0.1:{port}/mcp",
+                  "headers": {"Authorization": f"Bearer {tokens[tier]}"}}
+           for name, port, tier in (("agent", AGENT_PORT, "write"),
+                                    ("exec", EXEC_PORT, "sensitive"))}
     client = MultiServerMCPClient(cfg)
     async with AsyncExitStack() as stack:
         sessions = {n: await stack.enter_async_context(client.session(n)) for n in cfg}

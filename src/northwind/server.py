@@ -7,41 +7,101 @@ from __future__ import annotations
 
 import argparse
 import functools
+import json
+import logging
 import os
+import time
 
 from mcp.server.fastmcp import FastMCP
 
-from . import policies
+from . import auth, policies
+from .logs import setup_logging
 from .store import Store
 
-TIERS = ("read", "write", "sensitive")
+TIERS = auth.TIERS
+audit_log = logging.getLogger("northwind.audit")
 
 
 class PermissionDenied(PermissionError):
     pass
 
 
-def granted_tier() -> str:
-    """Tier granted to the current connection.
-
-    Day 1: a process-wide setting (default read-only, safe for Claude Desktop).
-    Day 4 replaces this with a lookup from the Bearer token of each request.
-    """
+def _process_ceiling() -> str:
     tier = os.environ.get("NORTHWIND_TIER", "read")
     if tier not in TIERS:
         raise PermissionDenied(f"Invalid NORTHWIND_TIER {tier!r}")
     return tier
 
 
+def _current_request():
+    """The HTTP request behind the current MCP message, or None on stdio."""
+    try:
+        return mcp.get_context().request_context.request
+    except (ValueError, AttributeError, LookupError):
+        return None
+
+
+def connection() -> tuple[str, str]:
+    """(tier, actor) for the current call.
+
+    stdio: the process setting ``NORTHWIND_TIER`` (a local trusted client such as Claude
+    Desktop). HTTP: the tier of the request's Bearer token, never above ``NORTHWIND_TIER``.
+    """
+    cap = _process_ceiling()
+    req = _current_request()
+    if req is None:
+        return cap, "stdio"
+    tier = auth.tier_for_token(auth.bearer(req.headers.get("authorization", "")),
+                               auth.configured_tokens())
+    if tier is None:
+        raise PermissionDenied("Missing or invalid bearer token.")
+    return auth.ceiling(tier, cap), f"token:{tier}"
+
+
+def granted_tier() -> str:
+    return connection()[0]
+
+
+def _arg_summary(fn, args, kwargs) -> str:
+    """Ids are logged; free text and personal data (emails, names, reasons) are not."""
+    names = fn.__code__.co_varnames[:fn.__code__.co_argcount]
+    pairs = {**dict(zip(names, args, strict=False)), **kwargs}
+    return json.dumps({k: (v if k.endswith("_id") else "<text>") for k, v in pairs.items()})
+
+
 def requires(tier: str):
     def deco(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            if TIERS.index(granted_tier()) < TIERS.index(tier):
-                raise PermissionDenied(
-                    f"{fn.__name__} requires the '{tier}' tier; this connection has "
-                    f"'{granted_tier()}'.")
-            return fn(*args, **kwargs)
+            t0 = time.perf_counter()
+            granted, actor = "?", "?"
+            outcome, detail = "ok", ""
+            try:
+                granted, actor = connection()
+                if TIERS.index(granted) < TIERS.index(tier):
+                    outcome = "denied"
+                    raise PermissionDenied(
+                        f"{fn.__name__} requires the '{tier}' tier; this connection has "
+                        f"'{granted}'.")
+                return fn(*args, **kwargs)
+            except PermissionDenied as e:
+                outcome, detail = "denied", str(e)
+                raise
+            except Exception as e:
+                outcome, detail = "error", f"{type(e).__name__}: {e}"
+                raise
+            finally:
+                ms = round((time.perf_counter() - t0) * 1000)
+                args_s = _arg_summary(fn, args, kwargs)
+                audit_log.info("tool_call", extra={
+                    "tool": fn.__name__, "actor": actor, "tier": granted, "needs": tier,
+                    "outcome": outcome, "ms": ms, "call_args": args_s})
+                if outcome != "ok" or tier != "read":  # reads are logged, not stored
+                    try:
+                        get_store().record_audit(actor, f"tool:{fn.__name__}", args_s,
+                                                 outcome, detail)
+                    except Exception:  # noqa: BLE001
+                        audit_log.exception("audit_write_failed")
         return wrapper
     return deco
 
@@ -210,8 +270,20 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8001)
     args = ap.parse_args()
+    setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
+    if args.transport == "stdio":
+        mcp.run(transport="stdio")
+        return
+    tokens = auth.configured_tokens()
+    if not tokens:
+        raise SystemExit("Refusing to serve HTTP without tokens: set NORTHWIND_TOKEN_READ, "
+                         "NORTHWIND_TOKEN_WRITE and/or NORTHWIND_TOKEN_SENSITIVE.")
+    import uvicorn
+
     mcp.settings.host, mcp.settings.port = args.host, args.port
-    mcp.run(transport=args.transport)
+    app = mcp.streamable_http_app()
+    app.add_middleware(auth.BearerMiddleware, tokens=tokens)
+    uvicorn.run(app, host=args.host, port=args.port, log_config=None)
 
 
 if __name__ == "__main__":
